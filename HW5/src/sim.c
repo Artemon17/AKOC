@@ -8,14 +8,14 @@
 #include "teams.h"
 #include "net.h"
 
-#include <string.h>
-
 static int count_burning(const World *w) {
     int n = w->map->rows * w->map->cols;
     int c = 0;
 
-    for (int i = 0; i < n; i++)
-        if (w->state[i] == ST_BURNING) c++;
+    for (int i = 0; i < n; i++) {
+        if (w->state[i] == ST_BURNING)
+            c++;
+    }
 
     return c;
 }
@@ -64,18 +64,25 @@ void sim_tick(World *w) {
     teams_extinguish(w);
     fire_spread(w);
 
-    net_server_poll();
     net_publish_state(w);
-    net_server_poll();
 }
 
 const char *sim_result_name(SimResult r) {
     switch (r) {
-        case RESULT_RUNNING: return "RUNNING";
-        case RESULT_EXTINGUISHED: return "EXTINGUISHED";
-        case RESULT_TERRITORY_EXHAUSTED: return "TERRITORY_EXHAUSTED";
-        case RESULT_TICK_LIMIT: return "TICK_LIMIT";
-        case RESULT_INTERRUPTED: return "INTERRUPTED";
+        case RESULT_RUNNING:
+            return "RUNNING";
+
+        case RESULT_EXTINGUISHED:
+            return "EXTINGUISHED";
+
+        case RESULT_TERRITORY_EXHAUSTED:
+            return "TERRITORY_EXHAUSTED";
+
+        case RESULT_TICK_LIMIT:
+            return "TICK_LIMIT";
+
+        case RESULT_INTERRUPTED:
+            return "INTERRUPTED";
     }
 
     return "?";

@@ -13,12 +13,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #define NET_MAX_CLIENTS 64
 #define NET_MAX_QUEUE (8U * 1024U * 1024U)
 #define NET_MAX_SNAPSHOT (8U * 1024U * 1024U)
+#define NET_QUEUE_TIMEOUT_MS 30000LL
 #define NET_INPUT_SIZE 512
+#define NET_TOKEN_SIZE 128
 
 typedef enum {
     NET_ROLE_CLIENT = 0,
@@ -43,6 +46,7 @@ typedef struct {
     size_t capacity;
     size_t used;
     size_t sent;
+    long long queue_started_ms;
 } NetClient;
 
 typedef struct {
@@ -55,8 +59,22 @@ typedef struct {
 static int listen_fd = -1;
 static int next_client_id = 1;
 static int shutdown_requested = 0;
+static int control_auth_enabled = 0;
 
+static char control_token[NET_TOKEN_SIZE];
 static NetClient clients[NET_MAX_CLIENTS];
+
+static void notify_controllers(const char *message);
+
+static long long monotonic_milliseconds(void) {
+    struct timespec now;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+        return 0;
+
+    return (long long)now.tv_sec * 1000LL +
+           (long long)now.tv_nsec / 1000000LL;
+}
 
 static int set_nonblocking(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
@@ -65,6 +83,35 @@ static int set_nonblocking(int fd) {
         return -1;
 
     return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+static int configure_control_auth(void) {
+    const char *token = getenv("FIRE_CONTROL_TOKEN");
+
+    control_auth_enabled = 0;
+    memset(control_token, 0, sizeof(control_token));
+
+    if (!token || !token[0]) {
+        fprintf(stderr,
+                "[NET] Управление отключено: FIRE_CONTROL_TOKEN не задан\n");
+        return 0;
+    }
+
+    size_t length = strlen(token);
+
+    if (length < 8 || length >= sizeof(control_token) ||
+        strpbrk(token, " \t\r\n") != NULL) {
+        fprintf(stderr,
+                "[NET] Ошибка: токен должен содержать от 8 до 127 символов без пробелов\n");
+        return -1;
+    }
+
+    memcpy(control_token, token, length);
+    control_auth_enabled = 1;
+
+    printf("[NET] Аутентификация управляющего клиента включена\n");
+
+    return 0;
 }
 
 static const char *role_name(NetRole role) {
@@ -83,13 +130,37 @@ static const char *role_name(NetRole role) {
 }
 
 static void client_close(NetClient *client) {
-    if (client->fd >= 0)
-        close(client->fd);
+    if (client->fd < 0)
+        return;
 
+    int id = client->id;
+    NetRole role = client->role;
+
+    char ip[INET_ADDRSTRLEN];
+    unsigned short port = client->port;
+
+    snprintf(ip, sizeof(ip), "%s", client->ip);
+
+    close(client->fd);
     free(client->out);
 
     memset(client, 0, sizeof(*client));
     client->fd = -1;
+
+    if (id > 0 && listen_fd >= 0) {
+        printf("[NET] Клиент %d отключился: %s (%s:%u)\n",
+               id, role_name(role), ip, (unsigned)port);
+
+        fflush(stdout);
+
+        char event[256];
+
+        snprintf(event, sizeof(event),
+                 "EVENT DISCONNECTED %d %s %s %u\n",
+                 id, role_name(role), ip, (unsigned)port);
+
+        notify_controllers(event);
+    }
 }
 
 static int queue_text(NetClient *client,
@@ -115,6 +186,9 @@ static int queue_text(NetClient *client,
         length > NET_MAX_QUEUE - client->used) {
         return -1;
     }
+
+    if (length > 0 && client->used == 0)
+        client->queue_started_ms = monotonic_milliseconds();
 
     size_t needed = client->used + length;
 
@@ -169,6 +243,28 @@ static int queue_format(NetClient *client,
     return queue_text(client, buffer, (size_t)length);
 }
 
+static void notify_controllers(const char *message) {
+    if (!message || listen_fd < 0)
+        return;
+
+    size_t length = strlen(message);
+
+    for (int i = 0; i < NET_MAX_CLIENTS; i++) {
+        NetClient *client = &clients[i];
+
+        if (client->fd < 0 ||
+            client->role != NET_ROLE_CONTROL) {
+            continue;
+        }
+
+        if (queue_text(client, message, length) != 0) {
+            fprintf(stderr,
+                    "[NET] Не удалось отправить уведомление управляющему клиенту %d\n",
+                    client->id);
+        }
+    }
+}
+
 static void flush_client(NetClient *client) {
     while (client->fd >= 0 && client->sent < client->used) {
         ssize_t n = send(
@@ -198,9 +294,33 @@ static void flush_client(NetClient *client) {
     if (client->fd >= 0) {
         client->used = 0;
         client->sent = 0;
+        client->queue_started_ms = 0;
 
         if (client->close_after_flush) {
             shutdown(client->fd, SHUT_WR);
+            client_close(client);
+        }
+    }
+}
+
+static void disconnect_stalled_clients(void) {
+    long long now = monotonic_milliseconds();
+
+    if (now == 0)
+        return;
+
+    for (int i = 0; i < NET_MAX_CLIENTS; i++) {
+        NetClient *client = &clients[i];
+
+        if (client->fd < 0 || client->used <= client->sent ||
+            client->queue_started_ms == 0) {
+            continue;
+        }
+
+        if (now - client->queue_started_ms >= NET_QUEUE_TIMEOUT_MS) {
+            fprintf(stderr,
+                    "[NET] Клиент %d отключён: очередь отправки не освобождалась 30 секунд\\n",
+                    client->id);
             client_close(client);
         }
     }
@@ -243,14 +363,16 @@ static void handle_disconnect_command(NetClient *controller,
 
     if (sscanf(line, "DISCONNECT %d %c", &id, &extra) != 1 ||
         id <= 0) {
-        queue_text(controller, "ERROR INVALID_ID\n", 17);
+        queue_text(controller, "ERROR INVALID_ID\n",
+                   sizeof("ERROR INVALID_ID\n") - 1);
         return;
     }
 
     int index = find_client_by_id(id);
 
     if (index < 0) {
-        queue_text(controller, "ERROR CLIENT_NOT_FOUND\n", 23);
+        queue_text(controller, "ERROR CLIENT_NOT_FOUND\n",
+                   sizeof("ERROR CLIENT_NOT_FOUND\n") - 1);
         return;
     }
 
@@ -258,7 +380,8 @@ static void handle_disconnect_command(NetClient *controller,
 
     if (target == controller ||
         target->role == NET_ROLE_CONTROL) {
-        queue_text(controller, "ERROR OPERATION_NOT_ALLOWED\n", 28);
+        queue_text(controller, "ERROR OPERATION_NOT_ALLOWED\n",
+                   sizeof("ERROR OPERATION_NOT_ALLOWED\n") - 1);
         return;
     }
 
@@ -266,7 +389,8 @@ static void handle_disconnect_command(NetClient *controller,
 
     if (queue_text(target, message, sizeof(message) - 1) != 0) {
         client_close(target);
-        queue_text(controller, "ERROR DISCONNECT_FAILED\n", 24);
+        queue_text(controller, "ERROR DISCONNECT_FAILED\n",
+                   sizeof("ERROR DISCONNECT_FAILED\n") - 1);
         return;
     }
 
@@ -289,16 +413,28 @@ static void handle_control_command(NetClient *controller,
 
     if (strcmp(line, "SHUTDOWN") == 0) {
         shutdown_requested = 1;
-        queue_text(controller, "OK SHUTDOWN\n", 12);
+
+        queue_text(controller, "OK SHUTDOWN\n",
+                   sizeof("OK SHUTDOWN\n") - 1);
         return;
     }
 
     if (strcmp(line, "PING") == 0) {
-        queue_text(controller, "PONG\n", 5);
+        queue_text(controller, "PONG\n", sizeof("PONG\n") - 1);
         return;
     }
 
-    queue_text(controller, "ERROR UNKNOWN_COMMAND\n", 22);
+    queue_text(controller, "ERROR UNKNOWN_COMMAND\n",
+               sizeof("ERROR UNKNOWN_COMMAND\n") - 1);
+}
+
+static void reject_control_client(NetClient *client,
+                                   const char *message) {
+    queue_text(client, message, strlen(message));
+
+    client->role = NET_ROLE_CLIENT;
+    client->role_selected = 1;
+    client->close_after_flush = 1;
 }
 
 static void handle_client_line(NetClient *client,
@@ -307,9 +443,33 @@ static void handle_client_line(NetClient *client,
         if (strcmp(line, "MONITOR") == 0 ||
             strcmp(line, "HELLO MONITOR") == 0) {
             client->role = NET_ROLE_MONITOR;
+        } else if (strncmp(line, "CONTROL ", 8) == 0) {
+            const char *provided_token = line + 8;
+
+            if (!control_auth_enabled) {
+                reject_control_client(
+                    client,
+                    "ERROR CONTROL_DISABLED\n"
+                );
+                return;
+            }
+
+            if (strcmp(provided_token, control_token) != 0) {
+                reject_control_client(
+                    client,
+                    "ERROR AUTHENTICATION_FAILED\n"
+                );
+                return;
+            }
+
+            client->role = NET_ROLE_CONTROL;
         } else if (strcmp(line, "CONTROL") == 0 ||
                    strcmp(line, "HELLO CONTROL") == 0) {
-            client->role = NET_ROLE_CONTROL;
+            reject_control_client(
+                client,
+                "ERROR TOKEN_REQUIRED\n"
+            );
+            return;
         } else {
             client->role = NET_ROLE_CLIENT;
         }
@@ -323,6 +483,16 @@ static void handle_client_line(NetClient *client,
             role_name(client->role)
         );
 
+        char event[256];
+
+        snprintf(event, sizeof(event),
+                 "EVENT ROLE %d %s %s %u\n",
+                 client->id,
+                 role_name(client->role),
+                 client->ip,
+                 (unsigned)client->port);
+
+        notify_controllers(event);
         return;
     }
 
@@ -364,6 +534,9 @@ static void read_client_data(NetClient *client) {
 
                 client->input[client->input_used++] = ch;
             }
+
+            if (client->fd < 0)
+                return;
 
             continue;
         }
@@ -446,11 +619,20 @@ static void accept_clients(void) {
 
         client->port = ntohs(peer.sin_port);
 
-        queue_format(
-            client,
-            "CONNECTED %d\n",
-            client->id
-        );
+        if (queue_format(client, "CONNECTED %d\n", client->id) != 0) {
+            client_close(client);
+            continue;
+        }
+
+        char event[256];
+
+        snprintf(event, sizeof(event),
+                 "EVENT CONNECTED %d %s %u\n",
+                 client->id,
+                 client->ip,
+                 (unsigned)client->port);
+
+        notify_controllers(event);
 
         printf(
             "[NET] Клиент %d подключился: %s:%u\n",
@@ -808,6 +990,9 @@ int net_server_start(const char *ip, int port) {
     if (!ip || port < 1 || port > 65535)
         return -1;
 
+    if (configure_control_auth() != 0)
+        return -1;
+
     int fd = socket(AF_INET, SOCK_STREAM, 0);
 
     if (fd < 0)
@@ -850,6 +1035,8 @@ int net_server_start(const char *ip, int port) {
 void net_server_wait(int timeout_ms) {
     if (listen_fd < 0)
         return;
+
+    disconnect_stalled_clients();
 
     struct pollfd descriptors[NET_MAX_CLIENTS + 1];
     int client_slots[NET_MAX_CLIENTS + 1];
@@ -914,6 +1101,8 @@ void net_server_wait(int timeout_ms) {
         if (clients[slot].fd >= 0 && (events & POLLOUT))
             flush_client(&clients[slot]);
     }
+
+    disconnect_stalled_clients();
 }
 
 void net_server_poll(void) {
@@ -1078,4 +1267,7 @@ void net_server_stop(void) {
         if (clients[i].fd >= 0)
             client_close(&clients[i]);
     }
+
+    memset(control_token, 0, sizeof(control_token));
+    control_auth_enabled = 0;
 }
